@@ -1,0 +1,851 @@
+import 'dart:async';
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:intl/intl.dart';
+
+// ============================================================
+// MAIN
+// ============================================================
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await [Permission.location, Permission.sms, Permission.phone].request();
+  runApp(const SafetyApp());
+}
+
+class SafetyApp extends StatelessWidget {
+  const SafetyApp({super.key});
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'নিরাপদ বাংলাদেশ',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        useMaterial3: true,
+        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFFD32F2F)),
+        appBarTheme: const AppBarTheme(
+            backgroundColor: Color(0xFFD32F2F), foregroundColor: Colors.white),
+      ),
+      home: const HomeScreen(),
+    );
+  }
+}
+
+// ============================================================
+// MODELS
+// ============================================================
+class TrustedContact {
+  final String id;
+  String name;
+  String phone;
+  String relation;
+  bool isPrimary;
+
+  TrustedContact({
+    required this.id,
+    required this.name,
+    required this.phone,
+    this.relation = '',
+    this.isPrimary = false,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'phone': phone,
+        'relation': relation,
+        'isPrimary': isPrimary,
+      };
+
+  factory TrustedContact.fromJson(Map<String, dynamic> j) => TrustedContact(
+        id: j['id'],
+        name: j['name'],
+        phone: j['phone'],
+        relation: j['relation'] ?? '',
+        isPrimary: j['isPrimary'] ?? false,
+      );
+}
+
+class Journey {
+  final String id;
+  String destination;
+  String withWhom;
+  DateTime startTime;
+  DateTime expectedArrival;
+  bool isActive;
+  bool isCompleted;
+  bool alertSent;
+
+  Journey({
+    required this.id,
+    required this.destination,
+    required this.withWhom,
+    required this.startTime,
+    required this.expectedArrival,
+    this.isActive = true,
+    this.isCompleted = false,
+    this.alertSent = false,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'destination': destination,
+        'withWhom': withWhom,
+        'startTime': startTime.toIso8601String(),
+        'expectedArrival': expectedArrival.toIso8601String(),
+        'isActive': isActive,
+        'isCompleted': isCompleted,
+        'alertSent': alertSent,
+      };
+
+  factory Journey.fromJson(Map<String, dynamic> j) => Journey(
+        id: j['id'],
+        destination: j['destination'],
+        withWhom: j['withWhom'] ?? '',
+        startTime: DateTime.parse(j['startTime']),
+        expectedArrival: DateTime.parse(j['expectedArrival']),
+        isActive: j['isActive'] ?? true,
+        isCompleted: j['isCompleted'] ?? false,
+        alertSent: j['alertSent'] ?? false,
+      );
+}
+
+class EmergencyProfile {
+  String bloodGroup;
+  String medicalNotes;
+  String emergencyMessage;
+  String address;
+
+  EmergencyProfile({
+    this.bloodGroup = '',
+    this.medicalNotes = '',
+    this.emergencyMessage = 'আমি বিপদে আছি। দয়া করে দ্রুত সাহায্য করুন।',
+    this.address = '',
+  });
+
+  Map<String, dynamic> toJson() => {
+        'bloodGroup': bloodGroup,
+        'medicalNotes': medicalNotes,
+        'emergencyMessage': emergencyMessage,
+        'address': address,
+      };
+
+  factory EmergencyProfile.fromJson(Map<String, dynamic> j) => EmergencyProfile(
+        bloodGroup: j['bloodGroup'] ?? '',
+        medicalNotes: j['medicalNotes'] ?? '',
+        emergencyMessage: j['emergencyMessage'] ?? '',
+        address: j['address'] ?? '',
+      );
+}
+
+// ============================================================
+// SERVICES
+// ============================================================
+class StorageService {
+  static const _contactsKey = 'trusted_contacts';
+  static const _journeysKey = 'journeys';
+  static const _profileKey = 'emergency_profile';
+
+  static Future<List<TrustedContact>> getContacts() async {
+    final p = await SharedPreferences.getInstance();
+    final raw = p.getString(_contactsKey);
+    if (raw == null) return [];
+    return (jsonDecode(raw) as List)
+        .map((e) => TrustedContact.fromJson(e))
+        .toList();
+  }
+
+  static Future<void> saveContacts(List<TrustedContact> c) async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString(_contactsKey,
+        jsonEncode(c.map((e) => e.toJson()).toList()));
+  }
+
+  static Future<List<Journey>> getJourneys() async {
+    final p = await SharedPreferences.getInstance();
+    final raw = p.getString(_journeysKey);
+    if (raw == null) return [];
+    return (jsonDecode(raw) as List).map((e) => Journey.fromJson(e)).toList();
+  }
+
+  static Future<void> saveJourneys(List<Journey> j) async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString(
+        _journeysKey, jsonEncode(j.map((e) => e.toJson()).toList()));
+  }
+
+  static Future<EmergencyProfile> getProfile() async {
+    final p = await SharedPreferences.getInstance();
+    final raw = p.getString(_profileKey);
+    if (raw == null) return EmergencyProfile();
+    return EmergencyProfile.fromJson(jsonDecode(raw));
+  }
+
+  static Future<void> saveProfile(EmergencyProfile p) async {
+    final sp = await SharedPreferences.getInstance();
+    await sp.setString(_profileKey, jsonEncode(p.toJson()));
+  }
+}
+
+class LocationService {
+  static Future<Position?> getCurrentLocation() async {
+    bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
+    if (!serviceEnabled) return null;
+    LocationPermission permission = await Geolocator.checkPermission();
+    if (permission == LocationPermission.denied) {
+      permission = await Geolocator.requestPermission();
+      if (permission == LocationPermission.denied) return null;
+    }
+    if (permission == LocationPermission.deniedForever) return null;
+    return await Geolocator.getCurrentPosition(
+        desiredAccuracy: LocationAccuracy.high,
+        timeLimit: const Duration(seconds: 15));
+  }
+
+  static String googleMapsLink(double lat, double lng) =>
+      'https://www.google.com/maps/search/?api=1&query=$lat,$lng';
+}
+
+class SmsService {
+  static Future<void> sendSms(String phone, String message) async {
+    final uri = Uri.parse('sms:$phone?body=${Uri.encodeComponent(message)}');
+    if (await canLaunchUrl(uri)) await launchUrl(uri);
+  }
+
+  static Future<void> makeCall(String phone) async {
+    final uri = Uri.parse('tel:$phone');
+    if (await canLaunchUrl(uri)) await launchUrl(uri);
+  }
+}
+
+class JourneyMonitor {
+  static Timer? _timer;
+
+  static void startMonitoring(Journey journey) {
+    _timer?.cancel();
+    final diff = journey.expectedArrival.difference(DateTime.now());
+    _timer = Timer(diff, () async {
+      final journeys = await StorageService.getJourneys();
+      final idx = journeys.indexWhere((j) => j.id == journey.id);
+      if (idx == -1) return;
+      final j = journeys[idx];
+      if (j.isCompleted || j.alertSent) return;
+
+      final contacts = await StorageService.getContacts();
+      final loc = await LocationService.getCurrentLocation();
+      final locText = loc != null
+          ? 'লোকেশন: ${loc.latitude.toStringAsFixed(5)}, ${loc.longitude.toStringAsFixed(5)}\n${LocationService.googleMapsLink(loc.latitude, loc.longitude)}'
+          : 'লোকেশন পাওয়া যায়নি';
+      final msg =
+          '⚠️ নিরাপদ যাত্রা সতর্কতা!\n${j.destination}-এ নির্ধারিত সময়ে পৌঁছাননি।\n$locText';
+      for (final c in contacts) {
+        await SmsService.sendSms(c.phone, msg);
+      }
+      j.alertSent = true;
+      journeys[idx] = j;
+      await StorageService.saveJourneys(journeys);
+    });
+  }
+
+  static void stopMonitoring() {
+    _timer?.cancel();
+    _timer = null;
+  }
+}
+
+// ============================================================
+// WIDGETS
+// ============================================================
+class SosButton extends StatelessWidget {
+  final VoidCallback onPressed;
+  final double size;
+  const SosButton({super.key, required this.onPressed, this.size = 180});
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onPressed,
+      child: Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          gradient: const RadialGradient(
+              colors: [Color(0xFFFF5252), Color(0xFFB71C1C)]),
+          boxShadow: [
+            BoxShadow(
+                color: Colors.red.withOpacity(0.5),
+                blurRadius: 20,
+                spreadRadius: 5)
+          ],
+        ),
+        child: const Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.warning_amber_rounded, color: Colors.white, size: 60),
+              SizedBox(height: 4),
+              Text('SOS',
+                  style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 32,
+                      fontWeight: FontWeight.bold,
+                      letterSpacing: 2)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class ContactTile extends StatelessWidget {
+  final TrustedContact contact;
+  final VoidCallback onDelete;
+  const ContactTile(
+      {super.key, required this.contact, required this.onDelete});
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      child: ListTile(
+        leading: CircleAvatar(
+          backgroundColor:
+              contact.isPrimary ? Colors.green.shade600 : Colors.blueGrey,
+          child: Icon(contact.isPrimary ? Icons.star : Icons.person,
+              color: Colors.white),
+        ),
+        title: Text(contact.name,
+            style: const TextStyle(fontWeight: FontWeight.bold)),
+        subtitle: Text(
+            '${contact.phone}${contact.relation.isNotEmpty ? ' • ${contact.relation}' : ''}'),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            IconButton(
+                icon: const Icon(Icons.call, color: Colors.green),
+                onPressed: () => SmsService.makeCall(contact.phone)),
+            IconButton(
+                icon: const Icon(Icons.delete, color: Colors.red),
+                onPressed: onDelete),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ============================================================
+// SCREENS
+// ============================================================
+class HomeScreen extends StatelessWidget {
+  const HomeScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('নিরাপদ বাংলাদেশ')),
+      body: SingleChildScrollView(
+        child: Column(children: [
+          const SizedBox(height: 20),
+          Center(
+              child: SosButton(
+                  size: 200,
+                  onPressed: () => Navigator.push(context,
+                      MaterialPageRoute(builder: (_) => const SosScreen())))),
+          const SizedBox(height: 8),
+          const Text('বিপদে এই বোতাম চাপুন',
+              style: TextStyle(fontSize: 16, color: Colors.grey)),
+          const SizedBox(height: 24),
+          GridView.count(
+            crossAxisCount: 2,
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            padding: const EdgeInsets.all(12),
+            children: [
+              _tile(context, 'বিশ্বস্ত নম্বর', Icons.people, Colors.blue,
+                  const TrustedContactsScreen()),
+              _tile(context, 'নিরাপদ যাত্রা', Icons.directions_walk,
+                  Colors.green, const SafeJourneyScreen()),
+              _tile(context, 'জরুরি প্রস্তুতি', Icons.medical_services,
+                  Colors.orange, const EmergencyProfileScreen()),
+              _tile(context, 'সেটিংস', Icons.settings, Colors.grey,
+                  const EmergencyProfileScreen()),
+            ],
+          ),
+        ]),
+      ),
+    );
+  }
+
+  Widget _tile(BuildContext context, String title, IconData icon, Color color,
+      Widget screen) {
+    return Card(
+      child: InkWell(
+        onTap: () =>
+            Navigator.push(context, MaterialPageRoute(builder: (_) => screen)),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, size: 48, color: color),
+            const SizedBox(height: 8),
+            Text(title, style: const TextStyle(fontWeight: FontWeight.bold)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class TrustedContactsScreen extends StatefulWidget {
+  const TrustedContactsScreen({super.key});
+  @override
+  State<TrustedContactsScreen> createState() => _TrustedContactsScreenState();
+}
+
+class _TrustedContactsScreenState extends State<TrustedContactsScreen> {
+  List<TrustedContact> _contacts = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    _contacts = await StorageService.getContacts();
+    setState(() {});
+  }
+
+  Future<void> _addContact() async {
+    final nameCtrl = TextEditingController();
+    final phoneCtrl = TextEditingController();
+    final relationCtrl = TextEditingController();
+    bool isPrimary = false;
+
+    await showDialog(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+              builder: (ctx, setD) => AlertDialog(
+                title: const Text('নতুন বিশ্বস্ত ব্যক্তি'),
+                content: SingleChildScrollView(
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    TextField(
+                        controller: nameCtrl,
+                        decoration:
+                            const InputDecoration(labelText: 'নাম')),
+                    TextField(
+                        controller: phoneCtrl,
+                        keyboardType: TextInputType.phone,
+                        decoration: const InputDecoration(
+                            labelText: 'মোবাইল নম্বর')),
+                    TextField(
+                        controller: relationCtrl,
+                        decoration: const InputDecoration(
+                            labelText: 'সম্পর্ক (ঐচ্ছিক)')),
+                    CheckboxListTile(
+                        value: isPrimary,
+                        onChanged: (v) => setD(() => isPrimary = v ?? false),
+                        title: const Text('প্রাথমিক জরুরি ব্যক্তি'),
+                        contentPadding: EdgeInsets.zero),
+                  ]),
+                ),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(ctx),
+                      child: const Text('বাতিল')),
+                  FilledButton(
+                      onPressed: () async {
+                        if (nameCtrl.text.trim().isEmpty ||
+                            phoneCtrl.text.trim().isEmpty) return;
+                        _contacts.add(TrustedContact(
+                            id: DateTime.now()
+                                .millisecondsSinceEpoch
+                                .toString(),
+                            name: nameCtrl.text.trim(),
+                            phone: phoneCtrl.text.trim(),
+                            relation: relationCtrl.text.trim(),
+                            isPrimary: isPrimary));
+                        await StorageService.saveContacts(_contacts);
+                        if (mounted) Navigator.pop(ctx);
+                        setState(() {});
+                      },
+                      child: const Text('সংরক্ষণ')),
+                ],
+              ),
+            ));
+  }
+
+  Future<void> _delete(String id) async {
+    _contacts.removeWhere((c) => c.id == id);
+    await StorageService.saveContacts(_contacts);
+    setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('বিশ্বস্ত নম্বর')),
+      body: _contacts.isEmpty
+          ? const Center(
+              child: Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Text(
+                      'এখনো কোনো নম্বর যোগ করা হয়নি।\nনিচের + বোতাম চেপে বিশ্বস্ত ব্যক্তিদের নম্বর যোগ করুন।',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: Colors.grey, fontSize: 16))))
+          : ListView.builder(
+              itemCount: _contacts.length,
+              itemBuilder: (_, i) => ContactTile(
+                  contact: _contacts[i],
+                  onDelete: () => _delete(_contacts[i].id))),
+      floatingActionButton: FloatingActionButton(
+          onPressed: _addContact, child: const Icon(Icons.add)),
+    );
+  }
+}
+
+class SosScreen extends StatefulWidget {
+  const SosScreen({super.key});
+  @override
+  State<SosScreen> createState() => _SosScreenState();
+}
+
+class _SosScreenState extends State<SosScreen> {
+  bool _sending = false;
+  String _status = '';
+
+  Future<void> _triggerSOS() async {
+    setState(() {
+      _sending = true;
+      _status = 'লোকেশন খোঁজা হচ্ছে...';
+    });
+    final contacts = await StorageService.getContacts();
+    if (contacts.isEmpty) {
+      setState(() {
+        _sending = false;
+        _status = '⚠️ কোনো বিশ্বস্ত নম্বর নেই! আগে নম্বর যোগ করুন।';
+      });
+      return;
+    }
+    final loc = await LocationService.getCurrentLocation();
+    final profile = await StorageService.getProfile();
+    final now = DateTime.now();
+    final timeStr =
+        '${now.day}/${now.month}/${now.year} ${now.hour}:${now.minute.toString().padLeft(2, '0')}';
+
+    String msg = '🚨 জরুরি SOS!\n${profile.emergencyMessage}\n';
+    if (loc != null) {
+      msg +=
+          '📍 লোকেশন: ${loc.latitude.toStringAsFixed(5)}, ${loc.longitude.toStringAsFixed(5)}\n';
+      msg +=
+          '${LocationService.googleMapsLink(loc.latitude, loc.longitude)}\n';
+    } else {
+      msg += '📍 লোকেশন পাওয়া যায়নি\n';
+    }
+    msg += '⏰ সময়: $timeStr';
+    if (profile.bloodGroup.isNotEmpty)
+      msg += '\n🩸 রক্তের গ্রুপ: ${profile.bloodGroup}';
+
+    setState(() => _status = '${contacts.length} জনকে SMS পাঠানো হচ্ছে...');
+    for (final c in contacts) {
+      await SmsService.sendSms(c.phone, msg);
+    }
+    if (!mounted) return;
+    setState(() {
+      _sending = false;
+      _status = '✅ ${contacts.length} জন বিশ্বস্ত ব্যক্তিকে বার্তা পাঠানো হয়েছে';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('SOS - জরুরি সহায়তা')),
+      body: Center(
+          child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    const Icon(Icons.warning_amber_rounded,
+                        size: 80, color: Colors.red),
+                    const SizedBox(height: 12),
+                    const Text('বিপদে থাকলে নিচের বোতাম চাপুন',
+                        style: TextStyle(
+                            fontSize: 18, fontWeight: FontWeight.bold),
+                        textAlign: TextAlign.center),
+                    const SizedBox(height: 8),
+                    const Text(
+                        'আপনার সব বিশ্বস্ত ব্যক্তিকে SMS-এ আপনার লোকেশন ও জরুরি বার্তা পাঠানো হবে।',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: Colors.grey)),
+                    const SizedBox(height: 40),
+                    SosButton(
+                        size: 220, onPressed: _sending ? () {} : _triggerSOS),
+                    const SizedBox(height: 24),
+                    if (_sending) const CircularProgressIndicator(),
+                    if (_status.isNotEmpty) ...[
+                      const SizedBox(height: 12),
+                      Text(_status,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                              fontSize: 15, fontWeight: FontWeight.w600)),
+                    ],
+                  ]))),
+    );
+  }
+}
+
+class SafeJourneyScreen extends StatefulWidget {
+  const SafeJourneyScreen({super.key});
+  @override
+  State<SafeJourneyScreen> createState() => _SafeJourneyScreenState();
+}
+
+class _SafeJourneyScreenState extends State<SafeJourneyScreen> {
+  List<Journey> _journeys = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    _journeys = await StorageService.getJourneys();
+    setState(() {});
+  }
+
+  Future<void> _startNewJourney() async {
+    final destCtrl = TextEditingController();
+    final withCtrl = TextEditingController();
+    DateTime expected = DateTime.now().add(const Duration(minutes: 30));
+
+    await showDialog(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+              builder: (ctx, setD) => AlertDialog(
+                title: const Text('নতুন যাত্রা'),
+                content: SingleChildScrollView(
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    TextField(
+                        controller: destCtrl,
+                        decoration:
+                            const InputDecoration(labelText: 'গন্তব্য')),
+                    TextField(
+                        controller: withCtrl,
+                        decoration: const InputDecoration(
+                            labelText: 'কার সঙ্গে যাচ্ছেন')),
+                    const SizedBox(height: 12),
+                    ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('পৌঁছানোর সময়'),
+                        subtitle: Text(
+                            DateFormat('dd MMM yyyy, hh:mm a')
+                                .format(expected)),
+                        trailing: const Icon(Icons.edit),
+                        onTap: () async {
+                          final d = await showDatePicker(
+                              context: ctx,
+                              initialDate: expected,
+                              firstDate: DateTime.now(),
+                              lastDate:
+                                  DateTime.now().add(const Duration(days: 7)));
+                          if (d == null) return;
+                          final t = await showTimePicker(
+                              context: ctx,
+                              initialTime: TimeOfDay.fromDateTime(expected));
+                          if (t == null) return;
+                          setD(() {
+                            expected = DateTime(
+                                d.year, d.month, d.day, t.hour, t.minute);
+                          });
+                        }),
+                  ]),
+                ),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(ctx),
+                      child: const Text('বাতিল')),
+                  FilledButton(
+                      onPressed: () async {
+                        if (destCtrl.text.trim().isEmpty) return;
+                        final j = Journey(
+                            id: DateTime.now()
+                                .millisecondsSinceEpoch
+                                .toString(),
+                            destination: destCtrl.text.trim(),
+                            withWhom: withCtrl.text.trim(),
+                            startTime: DateTime.now(),
+                            expectedArrival: expected);
+                        _journeys.add(j);
+                        await StorageService.saveJourneys(_journeys);
+                        JourneyMonitor.startMonitoring(j);
+
+                        final contacts = await StorageService.getContacts();
+                        final loc =
+                            await LocationService.getCurrentLocation();
+                        final msg =
+                            '🚶 নিরাপদ যাত্রা শুরু\nগন্তব্য: ${j.destination}\nসঙ্গে: ${j.withWhom}\nপৌঁছানোর কথা: ${DateFormat('hh:mm a').format(expected)}'
+                            '${loc != null ? '\n📍 ${LocationService.googleMapsLink(loc.latitude, loc.longitude)}' : ''}';
+                        for (final c in contacts) {
+                          await SmsService.sendSms(c.phone, msg);
+                        }
+                        if (mounted) Navigator.pop(ctx);
+                        setState(() {});
+                      },
+                      child: const Text('যাত্রা শুরু')),
+                ],
+              ),
+            ));
+  }
+
+  Future<void> _markCompleted(Journey j) async {
+    j.isCompleted = true;
+    j.isActive = false;
+    final idx = _journeys.indexWhere((x) => x.id == j.id);
+    if (idx != -1) _journeys[idx] = j;
+    await StorageService.saveJourneys(_journeys);
+    JourneyMonitor.stopMonitoring();
+    final contacts = await StorageService.getContacts();
+    final msg = '✅ নিরাপদে পৌঁছেছি!\nগন্তব্য: ${j.destination}';
+    for (final c in contacts) {
+      await SmsService.sendSms(c.phone, msg);
+    }
+    setState(() {});
+    if (mounted)
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('যাত্রা সম্পন্ন! বিশ্বস্তদের জানানো হয়েছে।')));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('নিরাপদ যাত্রা')),
+      body: _journeys.isEmpty
+          ? const Center(
+              child: Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Text(
+                      'কোনো যাত্রা নেই।\n+ বোতাম চেপে নতুন যাত্রা শুরু করুন।\n\nনির্ধারিত সময়ে পৌঁছাতে না পারলে বিশ্বস্ত ব্যক্তিরা স্বয়ংক্রিয়ভাবে সতর্কবার্তা পাবেন।',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: Colors.grey, fontSize: 15))))
+          : ListView.builder(
+              itemCount: _journeys.length,
+              itemBuilder: (_, i) {
+                final j = _journeys[i];
+                return Card(
+                  margin:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  child: ListTile(
+                    leading: Icon(
+                        j.isCompleted
+                            ? Icons.check_circle
+                            : (j.isActive
+                                ? Icons.directions_walk
+                                : Icons.history),
+                        color:
+                            j.isCompleted ? Colors.green : Colors.orange),
+                    title: Text(j.destination,
+                        style: const TextStyle(fontWeight: FontWeight.bold)),
+                    subtitle: Text(
+                        'সঙ্গে: ${j.withWhom}\nপৌঁছানো: ${DateFormat('hh:mm a').format(j.expectedArrival)}'),
+                    trailing: j.isActive && !j.isCompleted
+                        ? FilledButton(
+                            onPressed: () => _markCompleted(j),
+                            child: const Text('পৌঁছেছি'))
+                        : const Text('সম্পন্ন'),
+                  ),
+                );
+              }),
+      floatingActionButton: FloatingActionButton(
+          onPressed: _startNewJourney, child: const Icon(Icons.add)),
+    );
+  }
+}
+
+class EmergencyProfileScreen extends StatefulWidget {
+  const EmergencyProfileScreen({super.key});
+  @override
+  State<EmergencyProfileScreen> createState() =>
+      _EmergencyProfileScreenState();
+}
+
+class _EmergencyProfileScreenState extends State<EmergencyProfileScreen> {
+  final _bloodCtrl = TextEditingController();
+  final _medicalCtrl = TextEditingController();
+  final _msgCtrl = TextEditingController();
+  final _addrCtrl = TextEditingController();
+  bool _loaded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final p = await StorageService.getProfile();
+    _bloodCtrl.text = p.bloodGroup;
+    _medicalCtrl.text = p.medicalNotes;
+    _msgCtrl.text = p.emergencyMessage;
+    _addrCtrl.text = p.address;
+    setState(() => _loaded = true);
+  }
+
+  Future<void> _save() async {
+    final p = EmergencyProfile(
+        bloodGroup: _bloodCtrl.text.trim(),
+        medicalNotes: _medicalCtrl.text.trim(),
+        emergencyMessage: _msgCtrl.text.trim(),
+        address: _addrCtrl.text.trim());
+    await StorageService.saveProfile(p);
+    if (mounted)
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('জরুরি তথ্য সংরক্ষিত হয়েছে')));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_loaded)
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    return Scaffold(
+      appBar: AppBar(title: const Text('জরুরি প্রস্তুতি')),
+      body: ListView(padding: const EdgeInsets.all(16), children: [
+        const Text(
+            'এই তথ্যগুলো SOS বার্তার সাথে বিশ্বস্ত ব্যক্তিদের পাঠানো হবে।',
+            style: TextStyle(color: Colors.grey)),
+        const SizedBox(height: 16),
+        TextField(
+            controller: _bloodCtrl,
+            decoration: const InputDecoration(
+                labelText: 'রক্তের গ্রুপ', border: OutlineInputBorder())),
+        const SizedBox(height: 12),
+        TextField(
+            controller: _addrCtrl,
+            decoration: const InputDecoration(
+                labelText: 'স্থায়ী ঠিকানা', border: OutlineInputBorder())),
+        const SizedBox(height: 12),
+        TextField(
+            controller: _medicalCtrl,
+            maxLines: 3,
+            decoration: const InputDecoration(
+                labelText: 'চিকিৎসা-সংক্রান্ত তথ্য',
+                border: OutlineInputBorder())),
+        const SizedBox(height: 12),
+        TextField(
+            controller: _msgCtrl,
+            maxLines: 2,
+            decoration: const InputDecoration(
+                labelText: 'জরুরি বার্তা', border: OutlineInputBorder())),
+        const SizedBox(height: 24),
+        FilledButton(onPressed: _save, child: const Text('সংরক্ষণ করুন')),
+      ]),
+    );
+  }
+}
